@@ -9,6 +9,8 @@ import {ActivityIndicator,Alert,Keyboard,Modal,Pressable,ScrollView,StyleSheet,T
 import {API_BASE} from '../utils/appconfig';
 import {getManagerContext} from '../stores/store';
 import {importGameLineup} from '../utils/scorebookLineups';
+import {battingOrder,savedBattingOrder,sameBattingOrder,protectedBattingPrefix,reconcileBattingOrder,lineupPayloadForOrder} from '../utils/scorebookBattingSync';
+import type {GameLineupPlayer} from '../utils/scorebookBattingSync';
 import {activePlayer} from '../utils/scorebookEngine';
 import {loadScorebook,saveScorebook,resetGameScorebook} from '../utils/scorebookStorage';
 import {ScorebookV2Document,ScorebookV2Event,PlateAppearanceResult,RunnerAdvance,PitchKind,SprayPoint} from '../utils/scorebookTypes';
@@ -370,6 +372,10 @@ export default function GameScorebook(){
  const [playerEdit,setPlayerEdit]=useState<null|{team:'away'|'home';slot:number;entryId:string;name:string;number:string;position:string;courtesyRunner:boolean}>(null);
  const [playerEditMode,setPlayerEditMode]=useState<'edit'|'replace'>('edit');
  const [positionPickerOpen,setPositionPickerOpen]=useState(false);
+ const [removeBatterConfirm,setRemoveBatterConfirm]=useState(false);
+ const [lineupSyncBusy,setLineupSyncBusy]=useState(false);
+ const [lineupSyncError,setLineupSyncError]=useState('');
+ const [lineupImportWarning,setLineupImportWarning]=useState('');
  const [individualStats,setIndividualStats]=useState<null|{playerId:string;teamId:string;name:string;pitcher:boolean}>(null);
  const [replacementId,setReplacementId]=useState('');
  const [benchOpen,setBenchOpen]=useState(false);
@@ -490,9 +496,25 @@ export default function GameScorebook(){
    const effectiveAway=assignment?.awayTeamId||old.awayTeamId;
    const priorHome=effectiveHome===old.homeTeamId?old.home:old.away;
    const priorAway=effectiveAway===old.awayTeamId?old.away:old.home;
-   const updated:ScorebookV2Document={...old,homeTeamId:effectiveHome,awayTeamId:effectiveAway,
+   let updated:ScorebookV2Document={...old,homeTeamId:effectiveHome,awayTeamId:effectiveAway,
     home:mergeTeam(priorHome,effectiveHome===teamId?own:other),
     away:mergeTeam(priorAway,effectiveAway===teamId?own:other)};
+   // A saved change to OUR Game Lineup may compact unplayed slots or append a
+   // previously nonbatting player. Never import a historical slot reorder, or
+   // make changes to the opponent's independently scored order.
+   if(old.status==='inProgress'&&!safeToReplace&&mine.savedAt&&Array.isArray(mine.players)){
+    const which=updated.homeTeamId===teamId?'home':'away';
+    const roster=mine.players as GameLineupPlayer[];
+    const desired=savedBattingOrder(roster);
+    const previousOrder=battingOrder(updated[which]);
+    if(!sameBattingOrder(previousOrder,desired)){
+     try{
+      const explicitlyBenched=new Set(roster.filter(p=>p.batting===false).map(p=>String(p.id)));
+      if(previousOrder.some(pid=>!desired.includes(pid)&&!explicitlyBenched.has(pid)))throw new Error('A scorer-only player or historical substitution is missing from the saved Game Lineup.');
+      updated=reconcileBattingOrder(updated,which,desired,id);
+     }catch(e:any){if(!cancelled)setLineupImportWarning(`Game Lineup change not applied: ${e?.message||'Review the batting order.'}`);}
+    }
+   }
    if(JSON.stringify(updated.home)!==JSON.stringify(old.home)||JSON.stringify(updated.away)!==JSON.stringify(old.away)||updated.homeTeamId!==old.homeTeamId||updated.awayTeamId!==old.awayTeamId){
     await saveScorebook(updated);
    }
@@ -527,11 +549,41 @@ export default function GameScorebook(){
   }catch{if(!cancelled)setHistoricalSprays([]);}finally{if(!cancelled)setHistoryLoading(false);}})();
   return()=>{cancelled=true;};
  },[scoreOpen,selectedId,doc?.gameId,sprayHistoryVersion,doc?.home.slots,doc?.away.slots,programId,teamId]);
+ // The existing manager-authorized Lineup save endpoint is used only for OUR
+ // batting order. No names, positions, opponent lineup, or shared copy is changed.
+ async function syncOwnBattingOrder(previous:ScorebookV2Document,next:ScorebookV2Document){
+  const oldTeam=previous.homeTeamId===teamId?previous.home:previous.away;
+  const newTeam=next.homeTeamId===teamId?next.home:next.away;
+  const before=battingOrder(oldTeam),after=battingOrder(newTeam);
+  if(sameBattingOrder(before,after))return;
+  const base=`${API_BASE}/api/game-lineups/${enc(programId)}/${enc(teamId)}/${enc(gameId)}`;
+  const response=await fetch(`${base}?managerPersonId=${enc(managerPersonId)}`,{cache:'no-store'});
+  const data=await response.json();
+  if(!response.ok||!data.ok||!Array.isArray(data.players))throw new Error(data.message||'Could not verify the saved Game Lineup.');
+  const roster=data.players as GameLineupPlayer[],serverOrder=savedBattingOrder(roster);
+  if(sameBattingOrder(serverOrder,after))return;
+  if(!sameBattingOrder(serverOrder,before))throw new Error('The saved Game Lineup has changed. Return to Game Lineup and reopen Scorebook before editing the batting order.');
+  const result=await fetch(`${base}/save`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({managerPersonId,players:lineupPayloadForOrder(roster,newTeam)})});
+  const saved=await result.json();
+  if(!result.ok||!saved.ok)throw new Error(saved.message||'Game Lineup could not be updated.');
+ }
  async function commit(next:ScorebookV2Document,historyAction:'normal'|'undo'|'redo'='normal'){
   if(lock.current)return false;
   // Protect team-owned scorebook identity through every edit, undo and finalization.
   if(next.ownerTeamId!==teamId||next.gameId!==gameId||next.programId!==programId){
    setMessage('Cannot save: this scorebook belongs to another team or game.');return false;
+  }
+  const original=docRef.current;
+  if(original&&original.status==='inProgress'&&next.status==='inProgress'&&!sameBattingOrder(battingOrder(original.homeTeamId===teamId?original.home:original.away),battingOrder(next.homeTeamId===teamId?next.home:next.away))){
+   lock.current=true;setLineupSyncBusy(true);setLineupSyncError('');
+   try{
+    await saveQueue.current;
+    await syncOwnBattingOrder(original,next);
+    if(docRef.current!==original)throw new Error('Scorebook changed during the lineup update. Reopen Scorebook.');
+   }catch(e:any){
+    const error=e?.message||'Could not update Game Lineup.';
+    setLineupSyncError(error);setMessage(error);Alert.alert('Batting order not changed',error);return false;
+   }finally{lock.current=false;setLineupSyncBusy(false);}
   }
   // Update the display immediately; serialize local writes without blocking taps on disk I/O.
   if(historyAction==='normal' && docRef.current &&
@@ -788,24 +840,22 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
    if(isOut&&s.outs>=3){Alert.alert('Three outs already');return;}void commit({...d,events:[...d.events,ev]});setMenu(null);
   }})).concat([{text:'Cancel',onPress:()=>{}}]));
  }
- function undo(){
+ async function undo(){
   const d=docRef.current;
   if(!d||d.status!=='inProgress'||!undoStack.current.length||lock.current)return;
-  const previous=undoStack.current.pop()!;
-  redoStack.current.push(d);
-  setUndoCount(undoStack.current.length);
-  setRedoCount(redoStack.current.length);
-  void commit(previous,'undo');
+  const previous=undoStack.current[undoStack.current.length-1];
+  if(!await commit(previous,'undo'))return;
+  undoStack.current.pop();redoStack.current.push(d);
+  setUndoCount(undoStack.current.length);setRedoCount(redoStack.current.length);
   setLanding(null);setPreviewResult(null);setMenu(null);
  }
- function redo(){
+ async function redo(){
   const d=docRef.current;
   if(!d||d.status!=='inProgress'||!redoStack.current.length||lock.current)return;
-  const next=redoStack.current.pop()!;
-  undoStack.current.push(d);
-  setUndoCount(undoStack.current.length);
-  setRedoCount(redoStack.current.length);
-  void commit(next,'redo');
+  const next=redoStack.current[redoStack.current.length-1];
+  if(!await commit(next,'redo'))return;
+  redoStack.current.pop();undoStack.current.push(d);
+  setUndoCount(undoStack.current.length);setRedoCount(redoStack.current.length);
   setLanding(null);setPreviewResult(null);setMenu(null);
  }
  function redoScreen(){setScreenRedo(old=>{if(!old.length)return old;const snap=old[old.length-1];setScreenUndo(u=>[...u,{menu,result,trajectory,landing,fielders:[...fielders],advances:advances.map(a=>({...a})),runnerReasons:{...runnerReasons},runnerErrors:{...runnerErrors},playErrorPosition,runnerOtherReasons:{...runnerOtherReasons},runnerOutDetails:{...runnerOutDetails},runnerOutFor}]);setResult(snap.result);setTrajectory(snap.trajectory);setLanding(snap.landing);setFielders(snap.fielders);setAdvances(snap.advances);setRunnerReasons(snap.runnerReasons);setRunnerErrors(snap.runnerErrors);setPlayErrorPosition(snap.playErrorPosition);setRunnerOtherReasons(snap.runnerOtherReasons);setRunnerOutDetails(snap.runnerOutDetails||{});setRunnerOutFor(snap.runnerOutFor||null);setMenu(snap.menu);return old.slice(0,-1);});}
@@ -995,6 +1045,8 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
   setPositionPickerOpen(false);
  }
  function closePlayerEdit(){
+  if(lock.current)return;
+  setRemoveBatterConfirm(false);setLineupSyncError('');
   setPositionPickerOpen(false);
   setPlayerEdit(null);setPositionConflict(null);setPlayerEditError('');
   if(returnToScoringAfterPlayerEdit.current){setScoreOpen(true);returnToScoringAfterPlayerEdit.current=false;}
@@ -1006,7 +1058,21 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
   const active=slot?.appearances.find(a=>a.exitedAtEvent===undefined)||slot?.appearances[slot.appearances.length-1];
   if(!active)return;
   setPlayerEdit({team:which,slot:slotNumber,entryId:active.entryId,name:active.player.name,number:active.player.jerseyNumber||'',position:active.position||'--',courtesyRunner:!!active.player.courtesyRunner});
-  setPositionPickerOpen(false);setPlayerEditMode('edit');setReplacementId('');setPlayerEditError('');setPositionConflict(null);
+  setRemoveBatterConfirm(false);setLineupSyncError('');setPositionPickerOpen(false);setPlayerEditMode('edit');setReplacementId('');setPlayerEditError('');setPositionConflict(null);
+ }
+ function canRemoveUnplayedBatter(d:ScorebookV2Document,edit:NonNullable<typeof playerEdit>){
+  const team=d[edit.team],slot=team.slots.find(s=>s.slot===edit.slot);
+  return d.status==='inProgress'&&team.slots.length>1&&!!slot&&slot.appearances.some(a=>a.entryId===edit.entryId&&a.exitedAtEvent===undefined)&&edit.slot>protectedBattingPrefix(team,d.events);
+ }
+ async function moveUnplayedBatterToBench(){
+  const d=docRef.current,edit=playerEdit;if(!d||!edit||lock.current)return;
+  setLineupSyncError('');
+  try{
+   if(!canRemoveUnplayedBatter(d,edit))throw new Error('This slot has recorded history or is the last batter. Use Skip Batter instead.');
+   const team=d[edit.team],entry=team.slots.find(s=>s.slot===edit.slot)!.appearances.find(a=>a.entryId===edit.entryId)!;
+   const next=reconcileBattingOrder(d,edit.team,battingOrder(team).filter(pid=>pid!==String(entry.player.id)),id);
+   if(await commit(next)){setSelectedId(null);setMessage(`${entry.player.name} moved to the bench. No out charged.`);closePlayerEdit();}
+  }catch(e:any){setLineupSyncError(e?.message||'Could not remove this batter.');}
  }
  async function savePlayerEdit(clearConflict=false){
   const d=docRef.current,edit=playerEdit;if(!d||!edit)return;
@@ -1243,9 +1309,9 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
  }).slice(-2).reverse();
  const runnerTeam=runnerTeamId===doc.home.teamId?doc.home:doc.away;
  const recentOutNames=recentOutIds.map(pid=>[...runnerTeam.slots.flatMap(slot=>slot.appearances).map(a=>a.player),...runnerTeam.bench].find(a=>a.id===pid)?.name||'Unknown');
- const active=doc.status==='inProgress';
+ const active=doc.status==='inProgress'&&!lineupSyncBusy;
  return <View style={styles.screen}><Stack.Screen options={{headerShown:false}}/>
-  <View style={styles.header}><Pressable onPress={()=>router.back()} style={styles.back}><Ionicons name="arrow-back" size={22} color="#fff"/></Pressable><Pressable onPress={()=>setGameSummaryOpen(true)} style={{flex:1}} accessibilityLabel="Open full game summary"><Text style={styles.title}>NTABL Scorebook</Text><Text style={styles.sub}>{doc.away.teamName} @ {doc.home.teamName}  ⓘ</Text></Pressable></View>
+  <View style={styles.header}><Pressable disabled={lineupSyncBusy} onPress={()=>router.back()} style={styles.back}><Ionicons name="arrow-back" size={22} color="#fff"/></Pressable><Pressable onPress={()=>setGameSummaryOpen(true)} style={{flex:1}} accessibilityLabel="Open full game summary"><Text style={styles.title}>NTABL Scorebook</Text><Text style={styles.sub}>{doc.away.teamName} @ {doc.home.teamName}  ⓘ</Text></Pressable></View>
   <View style={{flex:1}}><ScrollView ref={lineupScrollRef} contentContainerStyle={{padding:8,paddingBottom:20}}>
    {/* Compact, high-contrast live game board inspired by the Announcer screen. */}
    <View style={{backgroundColor:'#0f172a',borderRadius:15,borderWidth:2,borderColor:'#334155',paddingVertical:12,paddingHorizontal:10,marginBottom:5}}>
@@ -1274,6 +1340,8 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
    </View>
    <View style={{flexDirection:'row',gap:4,marginVertical:8}}>{(['away','home'] as const).map(x=><Pressable key={x} onPress={()=>setSide(x)} style={{flex:1,backgroundColor:side===x?INK:'#d7edf8',padding:9,alignItems:'center'}}><Text style={{color:side===x?'white':INK,fontWeight:'800',fontSize:12}}>{x==='away'?doc.away.teamName:doc.home.teamName}</Text></Pressable>)}</View>
    {<>
+   {lineupImportWarning?<Text style={{color:'#92400e',backgroundColor:'#fef3c7',padding:10,borderRadius:8,fontWeight:'700'}}>{lineupImportWarning}</Text>:null}
+   {lineupSyncBusy?<Text style={{color:INK,textAlign:'center',padding:8,fontWeight:'700'}}>Updating Game Lineup…</Text>:null}
    {sideChangePending?<Text style={{fontWeight:'900',color:'#0e7490',textAlign:'center',padding:9}}>Next half-inning — opening the next batter in 3 seconds…</Text>:null}
    <Text style={{fontWeight:'900',color:INK,marginVertical:8}}>Scroll Horizontally to View All Innings</Text>
    <View style={{position:'relative'}}><ScrollView ref={inningScrollRef} horizontal showsHorizontalScrollIndicator={true} onContentSizeChange={()=>{if(phoneScorebook)inningScrollRef.current?.scrollTo({x:scrollTargetRef.current,animated:false});}}><View style={{borderTopWidth:1,borderLeftWidth:1,borderColor:RULE,backgroundColor:'white'}}>
@@ -1310,7 +1378,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
      </View>;})}
    </View>:null}</View>
    {shown.teamId===opponentTeamId&&!shown.slots.length?<View style={styles.paper}><Text style={styles.heading}>Opponent batting order</Text><TextInput placeholder="Player name" style={styles.input} value={newOpponent} onChangeText={setNewOpponent}/><Pressable style={styles.button} onPress={()=>void addOpponent()}><Text style={styles.white}>Add Batter</Text></Pressable></View>:null}
-   <Pressable onPress={()=>openBench(side,false,false)} style={[styles.button,{marginTop:10,backgroundColor:'#334155',minHeight:50}]}><Text style={[styles.white,{fontSize:16}]}>Access Bench Players</Text></Pressable>
+   <Pressable onPress={()=>openBench(side,doc.status==='inProgress',false)} style={[styles.button,{marginTop:10,backgroundColor:'#334155',minHeight:50}]}><Text style={[styles.white,{fontSize:16}]}>Access Bench Players</Text></Pressable>
    <Pressable onPress={()=>openScorebookLineupEditor(side)} style={[styles.button,{marginTop:10,backgroundColor:'#075486'}]}><View style={{flexDirection:'row',gap:8,alignItems:'center'}}><Ionicons name="create-outline" size={19} color="white"/><Text style={styles.white}>Edit {side==='away'?'Visiting':'Home'} Lineup</Text></View></Pressable>
    <Text style={{fontSize:11,color:INK,marginTop:8}}>Tap a player's inning square to open the enlarged traditional scoring box. Existing plays open for review.</Text>
    </>}
@@ -1351,13 +1419,17 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
     {([{label:doc.status==='draft'?'Start Game':doc.status==='final'?'Edit Game':'End Game',run:changeStatus},...(doc.status==='final'?[{label:'Postgame Summary',run:openPostgame}]:[]),{label:'Edit Visiting Lineup',run:()=>openScorebookLineupEditor('away')},{label:'Edit Home Lineup',run:()=>openScorebookLineupEditor('home')},{label:'Access Bench Players',run:()=>openBench(side,true,false)},{label:'Play-by-Play',run:()=>setHistoryOpen(true)},{label:'Team Stats',run:()=>{setBoxScoreSide(side);setBoxScoreOpen(true);}},{label:'Adjust Score',run:openAdjustScore},{label:`Set Innings (${(doc as any).scheduledInnings===9?9:7})`,run:()=>setInningsOpen(true)},{label:'Swap Home/Away',run:swapHomeAway},{label:'Reset Game Data',run:()=>setConfirmAction('reset')}] as {label:string;run:()=>void}[]).map(item=><Pressable key={item.label} style={[styles.chip,{minHeight:48,alignItems:'center'},item.label==='Start Game'?{backgroundColor:'#15803d',borderColor:'#15803d'}:item.label==='End Game'?{backgroundColor:'#b91c1c',borderColor:'#b91c1c'}:null]} onPress={()=>{setOptionsOpen(false);item.run();}}><View style={{flexDirection:'row',alignItems:'center',justifyContent:'center',gap:8}}>{item.label==='Start Game'?<Ionicons name="play-circle-outline" size={21} color="white"/>:item.label==='End Game'?<Ionicons name="flag-outline" size={21} color="white"/>:null}<Text style={[styles.bold,{fontSize:15,textAlign:'center'},(item.label==='Start Game'||item.label==='End Game')?{color:'#ffffff'}:null]}>{item.label}</Text></View></Pressable>)}
    </ScrollView></View></View></Modal>
    <Modal visible={inningsOpen} transparent animationType="fade" onRequestClose={()=>setInningsOpen(false)}><View style={{flex:1,backgroundColor:'#0009',justifyContent:'center',padding:24}}><View style={{backgroundColor:'white',borderRadius:16,padding:20,gap:12}}><Text style={[styles.heading,{fontSize:20}]}>Scheduled Innings</Text><Text style={styles.muted}>Choose the regulation game length. Tied games can continue into extra innings.</Text>{([7,9] as const).map(n=><Pressable key={n} onPress={()=>setScheduledInnings(n)} style={[styles.chip,{minHeight:50,backgroundColor:((doc as any).scheduledInnings===9?9:7)===n?'#bfdbfe':'#f1f5f9'}]}><Text style={styles.bold}>{n} Innings</Text></Pressable>)}<Pressable onPress={()=>setInningsOpen(false)} style={styles.chip}><Text style={styles.bold}>Cancel</Text></Pressable></View></View></Modal>
-   <Modal visible={(!!playerEdit||!!benchPlayerId)&&!individualStats} transparent animationType="fade" onRequestClose={()=>{if(positionPickerOpen){setPositionPickerOpen(false);return;}closePlayerEdit();setBenchPlayerId('');}}>
-    <View style={{flex:1,backgroundColor:'#0009',justifyContent:'center',padding:15}}><View pointerEvents={positionPickerOpen?'none':'auto'} accessibilityElementsHidden={positionPickerOpen} importantForAccessibility={positionPickerOpen?'no-hide-descendants':'auto'} style={{backgroundColor:'white',borderRadius:16,padding:16,maxHeight:'90%'}}>
+   <Modal visible={(!!playerEdit||!!benchPlayerId)&&!individualStats} transparent animationType="fade" onRequestClose={()=>{if(lineupSyncBusy)return;if(removeBatterConfirm){setRemoveBatterConfirm(false);return;}if(positionPickerOpen){setPositionPickerOpen(false);return;}closePlayerEdit();setBenchPlayerId('');}}>
+    <View style={{flex:1,backgroundColor:'#0009',justifyContent:'center',padding:15}}><View pointerEvents={positionPickerOpen||removeBatterConfirm||lineupSyncBusy?'none':'auto'} accessibilityElementsHidden={positionPickerOpen||removeBatterConfirm} importantForAccessibility={positionPickerOpen||removeBatterConfirm?'no-hide-descendants':'auto'} style={{backgroundColor:'white',borderRadius:16,padding:16,maxHeight:'90%'}}>
      <Text style={[styles.heading,{fontSize:21,textAlign:'center'}]}>{benchPlayerId?'Edit Bench Player':'Edit Player'}</Text>
      <Text style={[styles.muted,{textAlign:'center',marginBottom:10}]}>{benchPlayerId?`Bench · ${subTeam==='away'?'Visitors':'Home'} (not batting)`:`Batting slot #${playerEdit?.slot} · ${playerEdit?.team==='away'?'Visitors':'Home'}`}</Text>
      {!benchPlayerId?<View style={{flexDirection:'row',gap:8,marginBottom:12}}>{(['edit','replace'] as const).map(mode=><Pressable key={mode} onPress={()=>{setPlayerEditMode(mode);setPlayerEditError('');}} style={[styles.chip,{flex:1,backgroundColor:playerEditMode===mode?'#bfdbfe':'#e2e8f0'}]}><Text style={[styles.bold,{textAlign:'center',fontSize:12}]}>{mode==='edit'?'Edit Player / Defense':'Replace Batter'}</Text></Pressable>)}</View>:null}
      
-     {!benchPlayerId?<Pressable onPress={()=>{if(playerEdit){openBench(playerEdit.team,false,true);setPlayerEdit(null);}}} style={[styles.button,{backgroundColor:INK,minHeight:48,marginBottom:10,justifyContent:'center'}]}><Text style={[styles.white,{fontSize:16,textAlign:'center'}]}>Access Bench Players</Text></Pressable>:null}
+     {!benchPlayerId?<Pressable onPress={()=>{if(playerEdit){openBench(playerEdit.team,doc.status==='inProgress',true);setPlayerEdit(null);}}} style={[styles.button,{backgroundColor:INK,minHeight:48,marginBottom:10,justifyContent:'center'}]}><Text style={[styles.white,{fontSize:16,textAlign:'center'}]}>Access Bench Players</Text></Pressable>:null}
+     {!benchPlayerId&&playerEdit&&playerEditMode==='edit'&&doc.status==='inProgress'?<View style={{marginBottom:10,gap:4}}>
+      <Pressable accessibilityRole="button" disabled={!canRemoveUnplayedBatter(doc,playerEdit)||lineupSyncBusy} onPress={()=>{setLineupSyncError('');setRemoveBatterConfirm(true);}} style={[styles.button,{backgroundColor:'#b91c1c',minHeight:46,justifyContent:'center',opacity:canRemoveUnplayedBatter(doc,playerEdit)?1:.45}]}><Text style={[styles.white,{textAlign:'center'}]}>Move to Bench (Not Batting)</Text></Pressable>
+      {!canRemoveUnplayedBatter(doc,playerEdit)?<Text style={styles.muted}>Only unplayed batting slots can be removed without shifting recorded scoring history.</Text>:null}
+     </View>:null}
      {!benchPlayerId&&playerEdit&&playerEditMode==='edit'?<View style={{flexDirection:'row',gap:8,marginBottom:10}}>
        {(['batting',...(playerEdit.position.toUpperCase()==='P'?['pitching']:[])] as string[]).map(kind=><Pressable key={kind} onPress={()=>{
          const team=playerEdit.team==='home'?doc.home:doc.away;
@@ -1390,6 +1462,20 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
        </View>
       </ScrollView>
       <Pressable accessibilityRole="button" onPress={()=>setPositionPickerOpen(false)} style={styles.positionPickerCancel}><Text>Cancel</Text></Pressable>
+     </View>
+    </View>:null}
+    {removeBatterConfirm?<View style={styles.positionPickerOverlay} accessibilityViewIsModal>
+     <View style={[styles.positionPickerModal,{gap:12}]}>
+      <View style={{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:8}}>
+       <Text style={[styles.heading,{fontSize:20,flex:1}]}>Move to Bench?</Text>
+       <Pressable accessibilityLabel="Close removal confirmation" disabled={lineupSyncBusy} onPress={()=>setRemoveBatterConfirm(false)}><Ionicons name="close-circle" size={29} color={INK}/></Pressable>
+      </View>
+      <Text style={{color:INK,fontSize:15}}>{playerEdit?.name} will no longer bat or occupy an active defensive position. The remaining unplayed hitters move up. No out is charged. The player stays on the bench and may be added to the bottom of the lineup later.</Text>
+      {lineupSyncError?<Text style={{color:'#b91c1c',fontWeight:'800'}}>{lineupSyncError}</Text>:null}
+      <View style={{flexDirection:'row',gap:8}}>
+       <Pressable disabled={lineupSyncBusy} onPress={()=>setRemoveBatterConfirm(false)} style={[styles.chip,{flex:1}]}><Text style={styles.bold}>Cancel</Text></Pressable>
+       <Pressable disabled={lineupSyncBusy} onPress={()=>void moveUnplayedBatterToBench()} style={[styles.button,{flex:1,backgroundColor:'#b91c1c',opacity:lineupSyncBusy?.6:1}]}><Text style={[styles.white,{textAlign:'center'}]}>{lineupSyncBusy?'Saving…':'Move to Bench'}</Text></Pressable>
+      </View>
      </View>
     </View>:null}
     </View>
@@ -1705,7 +1791,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
       <Text style={[styles.muted,{textAlign:'center',fontSize:15}]}>Count as Out?</Text>
       <View style={{flexDirection:'row',gap:10}}>
        <Pressable accessibilityRole="button" style={[styles.button,{flex:1,backgroundColor:'#b91c1c'}]} onPress={()=>void confirmMiscAction('skipOut')}><Text style={[styles.white,{textAlign:'center'}]}>Yes — Out</Text></Pressable>
-       <Pressable accessibilityRole="button" style={[styles.button,{flex:1,backgroundColor:INK}]} onPress={()=>void confirmMiscAction('skipNoOut')}><Text style={[styles.white,{textAlign:'center'}]}>No — No Out</Text></Pressable>
+       <Pressable accessibilityRole="button" style={[styles.button,{flex:1,backgroundColor:'#15803d'}]} onPress={()=>void confirmMiscAction('skipNoOut')}><Text style={[styles.white,{textAlign:'center'}]}>No — Not Out</Text></Pressable>
       </View>
      </>}
      <Pressable accessibilityRole="button" style={[styles.chip,{minHeight:44,backgroundColor:'#e2e8f0'}]} onPress={()=>setMiscDialog(null)}><Text style={styles.bold}>Cancel</Text></Pressable>

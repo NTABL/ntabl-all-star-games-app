@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
-import { router, Stack, useLocalSearchParams } from "expo-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { router, Stack, useLocalSearchParams, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator, Alert, Modal, Platform, Pressable, ScrollView, StyleSheet,
   Switch, Text, TextInput, View,
@@ -54,20 +54,25 @@ export default function GameLineupBuilderScreen() {
   const [scoreShareError,setScoreShareError]=useState('');
   const [saveNotice,setSaveNotice]=useState<null|{title:string;message:string;success:boolean}>(null);
   const autoSaveTimer = useRef<ReturnType<typeof setTimeout>|null>(null);
+  const lineupSavePending=useRef(false);
+  const retainUnsaved=useRef(false);
+  retainUnsaved.current=dirty||saving;
 
   const batting = useMemo(() => battingIds.map(id => players.find(x=>x.id===id)).filter((x):x is Player=>!!x && x.batting!==false), [players, battingIds]);
   const subs = useMemo(() => players.filter(x=>x.batting===false || !battingIds.includes(x.id)), [players, battingIds]);
   const opponentBatting = opponentPlayers.filter(x=>x.batting!==false).sort((a,b)=>Number(a.battingOrder||999)-Number(b.battingOrder||999));
   const opponentSubs = opponentPlayers.filter(x=>x.batting===false);
 
-  useEffect(()=>{ loadMine(); },[]);
+  useFocusEffect(useCallback(()=>{
+    if(!retainUnsaved.current&&!lineupSavePending.current)void loadMine();
+  },[programId,teamId,gameId,managerPersonId]));
   useEffect(()=>{ if(activeTab==="opponent") loadOpponent(); },[activeTab]);
   useEffect(()=>{
-    if(viewOnly || !dirty) return;
+    if(viewOnly || !dirty || saving || dragging || editing || subTarget || addOpen || status==='Save failed') return;
     if(autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
     autoSaveTimer.current=setTimeout(()=>saveLineup(true),2000);
     return ()=>{ if(autoSaveTimer.current) clearTimeout(autoSaveTimer.current); };
-  },[dirty, players, battingIds]);
+  },[dirty, players, battingIds, saving, dragging, editing, subTarget, addOpen]);
 
   function markChanged(){ if(viewOnly) return; setDirty(true); setStatus("Changes not saved"); }
   function applyLoaded(list: Player[]){
@@ -79,10 +84,10 @@ export default function GameLineupBuilderScreen() {
   async function loadMine(){
     try{
       setLoading(true);
-      const r=await fetch(`${API_BASE}/api/game-lineups/${encodeURIComponent(programId)}/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}?managerPersonId=${encodeURIComponent(managerPersonId)}`);
+      const r=await fetch(`${API_BASE}/api/game-lineups/${encodeURIComponent(programId)}/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}?managerPersonId=${encodeURIComponent(managerPersonId)}`,{cache:"no-store"});
       const j=await r.json();
       if(!r.ok||!j?.ok) throw new Error(j?.message||"Lineup could not be loaded.");
-      applyLoaded(Array.isArray(j.players)?j.players:[]); setSharedAt(j.sharedAt||""); setCanUnshare(!!j.canUnshare); setGameStartTime(j.gameStartTime?Number(j.gameStartTime):null); setDirty(false);
+      applyLoaded(Array.isArray(j.players)?j.players:[]); setSharedAt(j.sharedAt||""); setCanUnshare(!!j.canUnshare); setGameStartTime(j.gameStartTime?Number(j.gameStartTime):null); setDirty(false); setStatus(j.savedAt?`Saved: ${new Date(j.savedAt).toLocaleTimeString()}`:"");
     }catch(e:any){ Alert.alert("Lineup",e?.message||"Lineup could not be loaded."); }
     finally{ setLoading(false); }
   }
@@ -104,11 +109,12 @@ export default function GameLineupBuilderScreen() {
   }
 
   async function saveLineup(auto=false){
-    if(!auto && autoSaveTimer.current){
+    if(autoSaveTimer.current){
       clearTimeout(autoSaveTimer.current);
       autoSaveTimer.current=null;
     }
-    if(viewOnly || saving) return false;
+    if(viewOnly || saving || dragging || lineupSavePending.current) return false;
+    lineupSavePending.current=true;
     try{
       setSaving(true); if(!auto)setStatus("Saving...");
       const r=await fetch(`${API_BASE}/api/game-lineups/${encodeURIComponent(programId)}/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}/save`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({managerPersonId,players:payloadPlayers()})});
@@ -122,7 +128,7 @@ export default function GameLineupBuilderScreen() {
       if(!auto)setSaveNotice({title:"Save Failed",message:e?.message||"Lineup could not be saved. Please try again.",success:false});
       return false;
     }
-    finally{setSaving(false);}
+    finally{lineupSavePending.current=false;setSaving(false);}
   }
 
   async function shareLineup(){
@@ -150,9 +156,11 @@ export default function GameLineupBuilderScreen() {
   }
 
 
-  function openScoreGame(){
-    if(saving)return;
-    if(dirty){setScoreShareError("Save your lineup changes before opening Score Game.");setScoreSharePrompt(true);return;}
+  async function openScoreGame(){
+    if(saving||lineupSavePending.current)return;
+    if(dirty&&!await saveLineup(true)){
+      setSaveNotice({title:"Save Failed",message:"Your lineup changes must be saved before opening Scorebook. Please try again.",success:false});return;
+    }
     if(!sharedAt){setScoreShareError('');setScoreSharePrompt(true);return;}
     router.push({pathname:"/gamescorebook",params:{programId,teamId,gameId,opponentTeamId,managerPersonId,teamName,opponentName,gameDate,gameTime}});
   }
@@ -178,7 +186,7 @@ export default function GameLineupBuilderScreen() {
     Alert.alert('Duplicate Defensive Position',message);return false;
   }
   function toggleBatting(player:Player,value:boolean){
-    if(viewOnly) return;
+    if(viewOnly||lineupSavePending.current) return;
     if(value&&!checkPosition(player,player.id))return;
     setPlayers(cur=>cur.map(x=>x.id===player.id?{...x,batting:value}:x));
     setBattingIds(cur=>value?(cur.includes(player.id)?cur:[...cur,player.id]):cur.filter(id=>id!==player.id)); markChanged();
@@ -200,13 +208,13 @@ export default function GameLineupBuilderScreen() {
           <View style={styles.nameRow}>{order?<View style={styles.order}><Text style={styles.orderText}>{order}</Text></View>:null}<Text style={styles.jersey}>#{player.jerseyNumber||"—"}</Text><Text style={styles.positionInline}>{player.position||"POS"}</Text><Text style={styles.name}>{player.name}</Text></View>
           {player.manual?<Text style={styles.meta}>Added Player</Text>:null}
         </View>
-        <Pressable onPress={()=>editable&&toggleCR(player)} disabled={!editable} style={[styles.cr,player.courtesyRunner&&styles.crOn]}><Text style={[styles.crText,player.courtesyRunner&&styles.crTextOn]}>CR</Text></Pressable>
+        <Pressable onPress={()=>editable&&toggleCR(player)} disabled={!editable||saving} style={[styles.cr,player.courtesyRunner&&styles.crOn]}><Text style={[styles.crText,player.courtesyRunner&&styles.crTextOn]}>CR</Text></Pressable>
       </View>
       {editable?<View style={styles.actions}>
-        <View style={styles.battingToggle}><Text style={styles.smallBold}>{player.batting!==false?"Batting":"Not Batting"}</Text><Switch value={player.batting!==false} onValueChange={v=>toggleBatting(player,v)}/></View>
-        <Pressable style={styles.editAction} onPress={()=>setEditing({...player})}><Ionicons name="create-outline" size={16} color="#fff"/><Text style={styles.actionText}>Edit</Text></Pressable>
-        {order?<Pressable style={styles.subAction} onPress={()=>setSubTarget(player)}><Ionicons name="swap-horizontal" size={16} color="#fff"/><Text style={styles.actionText}>Sub</Text></Pressable>:null}
-        {drag?<Pressable onLongPress={drag} delayLongPress={220} style={styles.drag}><Ionicons name="reorder-three" size={22} color="#1e3a8a"/><Text style={styles.dragText}>Hold & Drag</Text></Pressable>:null}
+        <View style={styles.battingToggle}><Text style={styles.smallBold}>{player.batting!==false?"Batting":"Not Batting"}</Text><Switch disabled={saving} value={player.batting!==false} onValueChange={v=>toggleBatting(player,v)}/></View>
+        <Pressable disabled={saving} style={styles.editAction} onPress={()=>setEditing({...player})}><Ionicons name="create-outline" size={16} color="#fff"/><Text style={styles.actionText}>Edit</Text></Pressable>
+        {order?<Pressable disabled={saving} style={styles.subAction} onPress={()=>setSubTarget(player)}><Ionicons name="swap-horizontal" size={16} color="#fff"/><Text style={styles.actionText}>Sub</Text></Pressable>:null}
+        {drag?<Pressable disabled={saving} onLongPress={drag} delayLongPress={220} style={styles.drag}><Ionicons name="reorder-three" size={22} color="#1e3a8a"/><Text style={styles.dragText}>Hold & Drag</Text></Pressable>:null}
       </View>:<View style={styles.viewOnly}><Text style={styles.viewOnlyText}>View Only</Text></View>}
     </View>;
   }
@@ -245,7 +253,7 @@ export default function GameLineupBuilderScreen() {
           <View style={styles.sideGutter} />
         </View>
         <Text style={styles.section}>Substitutes ({subs.length})</Text>{subs.length?<View style={styles.lineupWithGutters}><View style={styles.sideGutter}/><View style={styles.lineupListColumn}>{subs.map(x=><View key={x.id}>{playerCard(x,!viewOnly)}</View>)}</View><View style={styles.sideGutter}/></View>:<Text style={styles.empty}>No substitutes listed.</Text>}
-        {!viewOnly?<View style={{alignItems:'center',marginTop:24,marginBottom:12}}><Pressable style={[styles.topButton,styles.add,{width:190,height:46}]} onPress={()=>setAddOpen(true)}><Ionicons name="person-add-outline" size={18} color="#fff"/><Text style={styles.buttonText}>Add Player</Text></Pressable></View>:null}
+        {!viewOnly?<View style={{alignItems:'center',marginTop:24,marginBottom:12}}><Pressable disabled={saving} style={[styles.topButton,styles.add,{width:190,height:46}]} onPress={()=>setAddOpen(true)}><Ionicons name="person-add-outline" size={18} color="#fff"/><Text style={styles.buttonText}>Add Player</Text></Pressable></View>:null}
       </>:<>
         {!opponentShared?<View style={styles.locked}><Ionicons name="eye-off-outline" size={40} color="#64748b"/><Text style={styles.lockedTitle}>Lineup Not Shared Yet</Text><Text style={styles.empty}>{opponentName} has not shared a lineup for this game.</Text><Pressable style={styles.refresh} onPress={loadOpponent}><Text style={styles.refreshText}>Check Again</Text></Pressable></View>:<>
           <Text style={styles.status}>Shared {opponentSharedAt?new Date(opponentSharedAt).toLocaleString():""}</Text><Text style={styles.section}>Batting Lineup ({opponentBatting.length})</Text><View style={styles.lineupWithGutters}><View style={styles.sideGutter}/><View style={styles.lineupListColumn}>{opponentBatting.map((x,i)=><View key={x.id}>{playerCard(x,false,i+1)}</View>)}</View><View style={styles.sideGutter}/></View><Text style={styles.section}>Substitutes ({opponentSubs.length})</Text>{opponentSubs.length?<View style={styles.lineupWithGutters}><View style={styles.sideGutter}/><View style={styles.lineupListColumn}>{opponentSubs.map(x=><View key={x.id}>{playerCard(x,false)}</View>)}</View><View style={styles.sideGutter}/></View>:<Text style={styles.empty}>No substitutes listed.</Text>}
