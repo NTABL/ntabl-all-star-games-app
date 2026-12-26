@@ -133,7 +133,7 @@ function HistoricalSprayOverlay({items,size}:{items:HistoricalSpray[];size:numbe
   </Svg>
  </View>;
 }
-function ScoreSquare({plays,allEvents=[],active,finalized=false,large=false,compact=false,balls=0,strikes=0,onPress,onAbbr,onRbi,rbi=0,previewResult,outsCount=0,onLanding,landing,trajectory='ground',baseRunners=[],onRunnerTap}:{plays:any[];allEvents?:ScorebookV2Event[];active?:boolean;finalized?:boolean;large?:boolean;compact?:boolean;balls?:number;strikes?:number;onPress?:()=>void;onAbbr?:(x:string)=>void;onRbi?:(n:number)=>void;rbi?:number;previewResult?:string;outsCount?:number;onLanding?:(p:SprayPoint)=>void;landing?:SprayPoint|null;trajectory?:'ground'|'line'|'fly';baseRunners?:{base:number;name:string;playerId:string}[];onRunnerTap?:(base:number)=>void}){
+function ScoreSquare({plays,allEvents=[],active,finalized=false,large=false,compact=false,balls=0,strikes=0,pitchSequence='',onPress,onAbbr,onRbi,rbi=0,previewResult,outsCount=0,onLanding,landing,trajectory='ground',baseRunners=[],onRunnerTap}:{plays:any[];allEvents?:ScorebookV2Event[];active?:boolean;finalized?:boolean;large?:boolean;compact?:boolean;balls?:number;strikes?:number;pitchSequence?:string;onPress?:()=>void;onAbbr?:(x:string)=>void;onRbi?:(n:number)=>void;rbi?:number;previewResult?:string;outsCount?:number;onLanding?:(p:SprayPoint)=>void;landing?:SprayPoint|null;trajectory?:'ground'|'line'|'fly';baseRunners?:{base:number;name:string;playerId:string}[];onRunnerTap?:(base:number)=>void}){
  const size=compact?270:large?350:110;
  const last=plays[plays.length-1];
  const recordedTrajectory=last&&['ground','line','fly'].includes(last.trajectory)?last.trajectory:(last?.result==='HR'||last?.result==='SF'?'fly':last?.result==='SAC'?'ground':'line');
@@ -194,6 +194,8 @@ function ScoreSquare({plays,allEvents=[],active,finalized=false,large=false,comp
   {isK?<SvgText fontFamily="Arial" x={288} y={353} textAnchor="middle" fontSize={105} fontWeight="600" fill="#333" transform={looking?'translate(576 0) scale(-1 1)':undefined}>K</SvgText>:notation?<SvgText fontFamily="Arial" x={288} y={345} textAnchor="middle" fontSize={notation.length>4?35:48} fontWeight="600" fill={isSkipped||last?.result==='OUT'?OUT_RED:'#173b57'}>{notation}</SvgText>:null}
   {[[48,483],[107,483],[166,483]].map(([x,y],i)=><Circle key={'ball'+i} cx={x} cy={y} r={24} stroke={SCORE_BLUE} strokeWidth={3.5} fill={i<balls?RUN_GREEN:'white'}/>)}
   {[[48,540],[107,540]].map(([x,y],i)=><Circle key={'strike'+i} cx={x} cy={y} r={24} stroke={SCORE_BLUE} strokeWidth={3.5} fill={i<strikes?OUT_RED:'white'}/>)}
+  {/* The pitch log uses the existing bottom margin. Long counts scale to fit without clipping. */}
+  {large&&pitchSequence?<SvgText fontFamily="Arial" x={23} y={583} fontSize={Math.min(22,550/(pitchSequence.length*.78))} fontWeight="bold" fill={SCORE_BLUE}>{pitchSequence}</SvgText>:null}
   {[400,469,539].map((x,i)=><G key={'out'+i}><SvgText fontFamily="Arial" x={x} y={545} textAnchor="middle" fontSize={38} fontWeight="bold" fill={SCORE_BLUE}>{i+1}</SvgText>{(i+1===(batterOutOrdinal||runnerOutOrdinal))?<Circle cx={x} cy={533} r={25} stroke={OUT_RED} strokeWidth={3.5} fill="none"/>:null}</G>)}
  </Svg>;
   function tapSquare(e:any){
@@ -236,6 +238,21 @@ function ScoreSquare({plays,allEvents=[],active,finalized=false,large=false,comp
 // Read-only history generated from the same locally saved events as the scorebook.
 // No second history database is maintained; Undo/Redo is reflected automatically.
 const pitchLetter=(kind:string)=>kind==='ball'?'B':kind==='foul'?'F':kind==='foulBunt'?'F':'S';
+// Group recorded pitch events by plate appearance, not by player for the entire game.
+// Runner actions and mid-count substitutions do not end the count; a completed PA
+// or a new half inning does. Never synthesize an unrecorded ball-in-play pitch.
+function atBatPitchSequences(events:ScorebookV2Event[],inning:number,half:'top'|'bottom',battingTeamId:string){
+ const completed=new Map<string,string>();
+ let pending='',pendingHalf='';
+ for(const event of events){
+  if(event.kind!=='pitch'&&event.kind!=='plateAppearance'&&event.kind!=='runner')continue;
+  const key=`${event.inning}:${event.half}:${event.battingTeamId}`;
+  if(key!==pendingHalf){pending='';pendingHalf=key;}
+  if(event.kind==='pitch')pending+=pitchLetter(event.pitch);
+  else if(event.kind==='plateAppearance'){completed.set(event.id,pending);pending='';}
+ }
+ return {completed,current:pendingHalf===`${inning}:${half}:${battingTeamId}`?pending:''};
+}
 const pitchName=(kind:string)=>({ball:'Ball',foul:'Foul',foulBunt:'Foul bunt',calledStrike:'Called strike',swingingStrike:'Swinging strike'} as Record<string,string>)[kind]||kind;
 const playName=(result:string)=>({BB:'Walk',IBB:'Intentional Walk',HBP:'Hit by Pitch',CI:'Catcher Interference',K:'Strikeout',OUT:'Out',ROE:'Reached on Error',FC:"Fielder's Choice",SAC:'Sacrifice',SF:'Sacrifice Fly','1B':'Single','2B':'Double','3B':'Triple',HR:'Home Run'} as Record<string,string>)[result]||result;
 function HistoryView({doc,onReview}:{doc:ScorebookV2Document;onReview:(eventId:string,inning:number,half:'top'|'bottom')=>void}){
@@ -1206,6 +1223,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
   return earlier?paColumn.get(earlier.id)||0:0;
  };
  const chosen=pa.find(x=>x.id===selectedId),displayPlayer=chosen?.playerId||current?.player.id;
+ const atBatPitches=atBatPitchSequences(doc.events,live.inning,live.half,liveTeam.teamId);
  const own=doc.home.teamId===teamId?doc.home:doc.away;
  const pitchEvents=doc.events.filter(e=>e.kind==='pitch');
  const hitCount=(team:string)=>pa.filter(e=>e.battingTeamId===team&&['1B','2B','3B','HR'].includes(e.result)).length;
@@ -1597,7 +1615,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
     <View style={{flexDirection:'row',alignItems:'center',justifyContent:'space-between',gap:7}}>
      <Pressable disabled={!current} onPress={()=>{if(!current)return;returnToScoringAfterPlayerEdit.current=true;setScoreOpen(false);const which=side;const slots=(which==='away'?doc.away:doc.home).slots;const ix=slots.findIndex(slot=>slot.appearances.some(a=>a.entryId===current.entryId));if(ix>=0)openPlayerEdit(which,ix+1,current.entryId);}} style={{flex:1,flexDirection:'row',alignItems:'center',gap:5}}><Text numberOfLines={1} style={{color:'white',fontWeight:'900',fontSize:18,flexShrink:1,textDecorationLine:current?'underline':'none'}}>{chosen?`Recorded: ${chosen.notation}`:current?`${current.player.jerseyNumber} ${current.player.name}`:'Scoring square'}</Text>{current?<Ionicons name="create-outline" size={17} color="#fde047"/>:null}</Pressable>
      <Pressable accessibilityLabel="Undo" onPress={()=>{if(menu&&screenUndo.length)undoScreen();else if(menu)previousScoringStep();else void undo();}} style={{padding:6,backgroundColor:'#334155',borderRadius:8}}><Ionicons name="arrow-undo" size={19} color="#fde047"/></Pressable>
-     <Pressable accessibilityLabel="Redo" onPress={redoScreen} disabled={!screenRedo.length} style={{padding:6,backgroundColor:'#334155',borderRadius:8,opacity:screenRedo.length?1:.45}}><Ionicons name="arrow-redo" size={19} color="#fde047"/></Pressable>
+     <Pressable accessibilityLabel="Redo" onPress={()=>{if(menu)redoScreen();else redo();}} disabled={menu?!screenRedo.length:!redoCount} style={{padding:6,backgroundColor:'#334155',borderRadius:8,opacity:(menu?screenRedo.length:redoCount)?1:.45}}><Ionicons name="arrow-redo" size={19} color="#fde047"/></Pressable>
      <Pressable accessibilityLabel="Close scoring" onPress={()=>{setScoreOpen(false);setMenu(null);setLanding(null);setPreviewResult(null);}} style={{padding:4}}><Ionicons name="close-circle" size={28} color="white"/></Pressable>
     </View>
     <Text style={{color:'#facc15',fontSize:13,fontWeight:'900',marginTop:3}}>INNING {inning} · {side==='away'?'VISITORS':'HOME'}</Text>
@@ -1608,7 +1626,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
     <Text style={{color:'#fde047',fontWeight:'900',textAlign:'center',marginTop:3}}>INNING {live.inning} · {live.half==='top'?'TOP':'BOTTOM'} · OUTS {live.outs}</Text>
    </View>
    <ScrollView contentContainerStyle={{padding:12,gap:9,alignItems:'stretch'}} keyboardShouldPersistTaps="handled">
-    <View style={{alignSelf:'center',width:350,height:350,alignItems:'center',position:'relative'}}><ScoreSquare large plays={chosen?[chosen]:[]} allEvents={doc.events} onLanding={!chosen&&menu==='inplay'?setLanding:undefined} landing={chosen?undefined:landing} trajectory={trajectory} outsCount={chosen?outAtPlay.get(chosen.id)||0:live.outs} previewResult={chosen?undefined:previewResult==='SAC'&&trajectory==='fly'?'SF':previewResult||undefined} balls={chosen?countAtPlay.get(chosen.id)?.balls||0:live.balls} strikes={chosen?countAtPlay.get(chosen.id)?.strikes||0:live.strikes} rbi={rbis} baseRunners={chosen?[]:baseRunners} onRunnerTap={base=>{if(!active)return;setRunnerBase(base);setRunnerDestination(base as 1|2|3);setRunnerSafe(true);setRunnerChoice(null);setRunnerFielders([]);setMenu('runnerOnly');}} onAbbr={abbr=>{if(chosen){Alert.alert('Recorded play','This play is saved. Historical editing is not yet implemented; use Undo for the most recent event.');return;}const r=abbr==='BT'?'SAC':abbr==='SF'?'SF':abbr==='HP'?'HBP':abbr as PlateAppearanceResult;choose(r);}}/>{!chosen&&showSprayHistory&&!menu&&live.balls===0&&live.strikes===0&&([...currentGameSprays(doc,current?.player),...historicalSprays.filter(item=>!String(item.id).startsWith('local:'))]).length>0?<HistoricalSprayOverlay items={[...currentGameSprays(doc,current?.player),...historicalSprays.filter(item=>!String(item.id).startsWith('local:'))]} size={350}/>:null}</View>
+    <View style={{alignSelf:'center',width:350,height:350,alignItems:'center',position:'relative'}}><ScoreSquare large plays={chosen?[chosen]:[]} allEvents={doc.events} onLanding={!chosen&&menu==='inplay'?setLanding:undefined} landing={chosen?undefined:landing} trajectory={trajectory} outsCount={chosen?outAtPlay.get(chosen.id)||0:live.outs} previewResult={chosen?undefined:previewResult==='SAC'&&trajectory==='fly'?'SF':previewResult||undefined} balls={chosen?countAtPlay.get(chosen.id)?.balls||0:live.balls} strikes={chosen?countAtPlay.get(chosen.id)?.strikes||0:live.strikes} pitchSequence={chosen?atBatPitches.completed.get(chosen.id)||'':atBatPitches.current} rbi={rbis} baseRunners={chosen?[]:baseRunners} onRunnerTap={base=>{if(!active)return;setRunnerBase(base);setRunnerDestination(base as 1|2|3);setRunnerSafe(true);setRunnerChoice(null);setRunnerFielders([]);setMenu('runnerOnly');}} onAbbr={abbr=>{if(chosen){Alert.alert('Recorded play','This play is saved. Historical editing is not yet implemented; use Undo for the most recent event.');return;}const r=abbr==='BT'?'SAC':abbr==='SF'?'SF':abbr==='HP'?'HBP':abbr as PlateAppearanceResult;choose(r);}}/>{!chosen&&showSprayHistory&&!menu&&live.balls===0&&live.strikes===0&&([...currentGameSprays(doc,current?.player),...historicalSprays.filter(item=>!String(item.id).startsWith('local:'))]).length>0?<HistoricalSprayOverlay items={[...currentGameSprays(doc,current?.player),...historicalSprays.filter(item=>!String(item.id).startsWith('local:'))]} size={350}/>:null}</View>
     <View style={{flexDirection:'row',flexWrap:'wrap',justifyContent:'center',gap:10}}>{([{key:'ball',text:'◯ Ball',color:'#16803c'},{key:'strike',text:'✕ Strike',color:'#c62828'},{key:'foul',text:'Foul',color:'#A47700'},{key:'inplay',text:'In-Play',color:'#16803c'},{key:'out',text:'Out',color:'#c62828'},{key:'other',text:'Misc',color:'#64748b'}] as const).map(a=><Pressable key={a.key} disabled={!active||!!chosen} onPress={()=>{setShowSprayHistory(false);if(a.key==='ball'){void pitch('ball');setMenu(null);}else if(a.key==='strike'){void pitch('calledStrike');}else if(a.key==='foul'){void pitch('foul');setMenu(null);}else if(a.key==='out'){choose('OUT');}else if(a.key==='other'){setMiscOpen(true);}else setMenu(a.key);}} style={{width:'31%',minHeight:68,justifyContent:'center',backgroundColor:a.color,borderRadius:13,paddingVertical:14,alignItems:'center',opacity:!active||!!chosen?.5:1,elevation:2}}><Text style={{fontSize:17,fontWeight:'900',color:'white'}}>{a.text}</Text></Pressable>)}</View>
     {chosen?<View style={{gap:9,alignItems:'center'}}><Text style={{color:INK,textAlign:'center'}}>Saved play · {chosen.result}. Corrections to existing plays are recorded in the audit history.</Text><Pressable disabled={doc.status!=='inProgress'} onPress={openEditSavedPlay} style={[styles.button,{backgroundColor:'#0e5685',padding:14,opacity:doc.status==='inProgress'?1:.5}]}><Text style={styles.white}>Edit Saved Play</Text></Pressable></View>:null}
    </ScrollView>
