@@ -1708,7 +1708,7 @@ function choose(r:PlateAppearanceResult){if(!doc)return;try{setScreenUndo([]);se
      <Pressable accessibilityLabel="Redo" onPress={()=>{if(menu)redoScreen();else redo();}} disabled={menu?!screenRedo.length:!redoCount} style={{padding:6,backgroundColor:'#334155',borderRadius:8,opacity:(menu?screenRedo.length:redoCount)?1:.45}}><Ionicons name="arrow-redo" size={19} color="#fde047"/></Pressable>
      <Pressable accessibilityLabel="Close scoring" onPress={()=>{setScoreOpen(false);setMenu(null);setLanding(null);setPreviewResult(null);}} style={{padding:4}}><Ionicons name="close-circle" size={28} color="white"/></Pressable>
     </View>
-    <Text style={{color:'#facc15',fontSize:13,fontWeight:'900',marginTop:3}}>INNING {inning} · {side==='away'?'VISITORS':'HOME'}</Text>
+    {chosen&&(chosen.inning!==live.inning||chosen.half!==live.half)?<Text style={{color:'#facc15',fontSize:13,fontWeight:'900',marginTop:3}}>VIEWING INNING {chosen.inning} · {chosen.half==='top'?'TOP':'BOTTOM'}</Text>:null}
    </View>
    <View style={{backgroundColor:'#0f2747',marginHorizontal:10,marginTop:9,borderRadius:9,padding:9}}>
     <View style={{flexDirection:'row',alignItems:'center',justifyContent:'space-around'}}><Text style={{color:'#bfdbfe',width:'40%',fontWeight:'900'}}>TEAM</Text>{['R','H','E'].map(x=><Text key={x} style={{color:'#bfdbfe',width:36,textAlign:'center',fontWeight:'900'}}>{x}</Text>)}</View>
